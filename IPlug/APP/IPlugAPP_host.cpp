@@ -425,83 +425,71 @@ bool IPlugAPPHost::TryToChangeAudioDriverType()
 
 bool IPlugAPPHost::TryToChangeAudio()
 {
-  int inputID = -1;
-  int outputID = -1;
-  ERoute inputDeviceDirection = ERoute::kInput;
+  // Resolve names within the correct route. ASIO requires one device that
+  // can open both routes, with the same channel counts InitAudio requests.
+  const auto supportsRoute = [&](int id, ERoute route) {
+    const auto& devices = route == ERoute::kInput ? mAudioInputDevs : mAudioOutputDevs;
+    if (id < 0 || static_cast<size_t>(id) >= mAudioIDDevNames.size() ||
+        std::find(devices.begin(), devices.end(), static_cast<uint32_t>(id)) == devices.end())
+      return false;
+    try
+    {
+      const auto info = mDAC->getDeviceInfo(id);
+      const auto available = route == ERoute::kInput ? info.inputChannels : info.outputChannels;
+      const auto required = static_cast<uint32_t>(std::max(0, GetPlug()->MaxNChannels(route)));
+      return info.probed && available >= required;
+    }
+    catch (const RtAudioError&)
+    {
+      return false;
+    }
+  };
 
-#if defined OS_WIN
-  if(mState.mAudioDriverType == kDeviceASIO)
-  {
-    inputID = GetAudioDeviceIdx(mState.mAudioOutDev.Get());
-    inputDeviceDirection = ERoute::kOutput;
-  }
-  else
-    inputID = GetAudioDeviceIdx(mState.mAudioInDev.Get());
-#elif defined OS_MAC
-  inputID = GetAudioDeviceIdx(mState.mAudioInDev.Get());
-#else
-  #error NOT IMPLEMENTED
+  bool requiresDuplex = false;
+#ifdef OS_WIN
+  requiresDuplex = mState.mAudioDriverType == kDeviceASIO;
 #endif
-  outputID = GetAudioDeviceIdx(mState.mAudioOutDev.Get());
+  const auto supportsOutput = [&](int id) {
+    return supportsRoute(id, ERoute::kOutput) && (!requiresDuplex || supportsRoute(id, ERoute::kInput));
+  };
+  const auto chooseDevice = [&](const char* name, const auto& devices, int defaultDevice, const auto& supports) {
+    for (const auto id : devices)
+      if (id < mAudioIDDevNames.size() && mAudioIDDevNames[id] == name && supports(id))
+        return static_cast<int>(id);
 
-  bool failedToFindDevice = false;
-  bool resetToDefault = false;
+    if (supports(defaultDevice))
+      return defaultDevice;
 
-  if (inputID == -1)
+    for (const auto id : devices)
+      if (supports(id))
+        return static_cast<int>(id);
+
+    return -1;
+  };
+
+  const int preferredOutput = requiresDuplex && !supportsOutput(mDefaultOutputDev) ? mDefaultInputDev : mDefaultOutputDev;
+  const int outputID = chooseDevice(mState.mAudioOutDev.Get(), mAudioOutputDevs, preferredOutput, supportsOutput);
+  const int inputID = requiresDuplex
+    ? outputID
+    : chooseDevice(mState.mAudioInDev.Get(), mAudioInputDevs, mDefaultInputDev,
+                   [&](int id) { return supportsRoute(id, ERoute::kInput); });
+
+  if (inputID < 0 || outputID < 0)
   {
-    const int fallbackInputID = GetFallbackAudioDevice(inputDeviceDirection);
-
-    if (fallbackInputID > -1)
-    {
-      resetToDefault = true;
-      inputID = fallbackInputID;
-
-      const std::string deviceName = GetAudioDeviceName(inputID);
-
-      if (inputDeviceDirection == ERoute::kOutput)
-      {
-        mState.mAudioInDev.Set(deviceName.c_str());
-        mState.mAudioOutDev.Set(deviceName.c_str());
-      }
-      else
-        mState.mAudioInDev.Set(deviceName.c_str());
-    }
-    else
-      failedToFindDevice = true;
-  }
-
-  if (outputID == -1)
-  {
-    const int fallbackOutputID = GetFallbackAudioDevice(ERoute::kOutput);
-
-    if (fallbackOutputID > -1)
-    {
-      resetToDefault = true;
-
-      outputID = fallbackOutputID;
-
-      mState.mAudioOutDev.Set(GetAudioDeviceName(outputID).c_str());
-    }
-    else
-      failedToFindDevice = true;
-  }
-
-  if (resetToDefault)
-  {
-    DBGMSG("couldn't find previous audio device, reseting to default\n");
-
-    UpdateINI();
-  }
-
-  if (failedToFindDevice)
     MessageBox(gHWND, "Please check your soundcard settings in Preferences", "Error", MB_OK);
-
-  if (inputID != -1 && outputID != -1)
-  {
-    return InitAudio(inputID, outputID, mState.mAudioSR, mState.mBufferSize);
+    return false;
   }
 
-  return false;
+  const auto inputName = GetAudioDeviceName(inputID);
+  const auto outputName = GetAudioDeviceName(outputID);
+  const bool changed = inputName != mState.mAudioInDev.Get() || outputName != mState.mAudioOutDev.Get();
+  mState.mAudioInDev.Set(inputName.c_str());
+  mState.mAudioOutDev.Set(outputName.c_str());
+  if (!InitAudio(inputID, outputID, mState.mAudioSR, mState.mBufferSize))
+    return false;
+  if (changed)
+    UpdateINI();
+  return true;
 }
 
 bool IPlugAPPHost::SelectMIDIDevice(ERoute direction, const char* pPortName)
